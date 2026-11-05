@@ -42,10 +42,13 @@ Credits:
 from pathlib import Path
 
 import argparse
+import atexit
 from dataclasses import dataclass, fields
 import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import itertools
+import importlib.metadata
+import importlib.util
 import math
 import numpy as np
 import os
@@ -92,10 +95,28 @@ SUPPORTED_DTYPES = {
     "mxfp8":           getattr(torch, "float8_e8m0fnu", None),
     "mxfp4":           getattr(torch, "float4_e2m1fn_x2", None) if hasattr(torch, "_scaled_mm_v2") else None,
     "nvfp4":           getattr(torch, "float4_e2m1fn_x2", None),
+    "bfloat8_b":        None,
+    "bfloat4_b":        None,
 }
 BLOCK_SCALED_DTYPES = ("mxfp8", "mxfp4", "nvfp4")
 
+# Tenstorrent: --dtype -> (ttnn dtype, default math fidelity, bytes per 32x32 tile)
+TT_DTYPES = {
+    "bfloat16":  ("bfloat16", "HiFi4", 2048),
+    "bfloat8_b": ("bfloat8_b", "HiFi2", 1088),
+    "bfloat4_b": ("bfloat4_b", "LoFi", 576),
+}
 
+TT_MAX_RELATIVE_RMSE = {"bfloat16": 0.02, "bfloat8_b": 0.03, "bfloat4_b": 0.30}
+
+# ttnn reads these at import: per-op kernel times come from its in-process device profiler (see TTArch)
+TT_PROFILER_ENV = {
+    "TT_METAL_DEVICE_PROFILER": "1",
+    "TT_METAL_PROFILER_MID_RUN_DUMP": "1",
+    "TT_METAL_PROFILER_CPP_POST_PROCESS": "1",
+    "TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES": "1",
+}
+ttnn = None  # imported by get_accelerator_arch() on Tenstorrent machines
 
 ### Architecture specific helper classes ###
 
@@ -146,6 +167,19 @@ class Arch:
     def set_device(self, index):
         """Make `index` the current device before anything is allocated; no-op on single-device archs."""
         pass
+
+    def gemm_fits(self, M, N, K, elem):
+        """True if A/B/C(+C_rand) for this shape fit in ~90% of free CUDA VRAM (or unknown)."""
+        try:
+            free, _total = torch.cuda.mem_get_info()
+        except Exception:
+            return True
+        need = (M * K + K * N + 2 * M * N) * elem + 256 * 2**20
+        return need < free * 0.9
+
+    def dtype_note(self, dtype):
+        """Extra text after the --dtype in the log header, for archs where the dtype alone doesn't pin the math."""
+        return ""
 
     # --- telemetry hooks --- An Arch opts into telemetry by setting telemetry_backend to a non-None id (see NVIDIAArch
     # / AMDArch / HPUArch). Once it does, it MUST implement telemetry_init + the readers below: the base raises
@@ -494,6 +528,243 @@ class MPSArch(Arch):
     def synchronize(self):
         torch.mps.synchronize()
 
+
+def tt_host_randn(rows, cols, chunk=16 * 2**20):
+    """Normal-distributed bf16 host matrix, generated in fp32 chunks: faster than bf16 randn, bounded scratch"""
+    out = torch.empty(rows * cols, dtype=torch.bfloat16)
+    for start in range(0, out.numel(), chunk):
+        out[start:start + chunk] = torch.randn(min(chunk, out.numel() - start))
+    return out.view(rows, cols)
+
+
+class TTNoOp:
+    """Stands in for l2_cache, C and C_rand on TT. Blackhole has no cache in front of DRAM to flush,
+    and every matmul rewrites C anyway. A real zero_/copy_ would also be a device program in the profiler
+    stream that times the matmuls, which must hold matmuls only."""
+    def zero_(self):
+        pass
+
+    def copy_(self):
+        pass
+
+
+class TTEvent:
+    """A point in the matmul stream. record() costs nothing and doesn't stop the queue, like a CUDA event:
+    it notes how many matmuls were issues so far. elapsed_time() then reads the profiler records arch.synchronize() drained."""
+    def __init__(self, tt_arch):
+        self._arch = tt_arch
+        self._at = None
+
+    def record(self):
+        self._at = self._arch.mark()
+
+    def elapsed_time(self, other):
+        """Milliseconds from this event to `other`, like torch.cuda.Event.elapsed_time"""
+        if self._at is None or other._at is None:
+            raise RuntimeError("Attempted to measure elapsed time before events were recorded")
+        return self._arch.elapsed_ms(self._at, other._at)
+
+
+class TTArch(Arch):
+    """Tenstorrent Blackhole (p150) via ttnn; run from tt-metal's python_env
+    
+    Timing: ttnn events can't be timed, so each matmul's time is read from ttnn's in-process device
+    profiler instead - the device kernel duration of its program, the time from the first core starting
+    to the last one finishing it. Every matmul the op() closure issues is counter; synchronize() reads
+    the profiler and keeps oe record per matmul, in issue order, so a TTEvent resolves to records: a
+    start/end pair around one matmul gets that matmul's kernel time, and a span over several gets the device
+    time from the first one's start to the last one's end as CUDA events would.
+    
+    Matmuls use TTNN's default (out-of-box) program config."""
+
+    KERNEL_DURATION = "DEVICE KERNEL DURATION [ns]"
+
+    def __init__(self):
+        self.arch = "tt"
+        self._dev = None
+        self._index = None
+        self.timing = "device"
+        self.math_fidelity = None
+        self.drain_ops = 500
+        self._profiler = all(os.environ.get(k) == v for k, v in TT_PROFILER_ENV.items())
+        self._timeline = 0
+        self._issued = 0        # matmuls issued
+        self._kernels = []      #(start, end, duration) per matmul in issued order
+        self._cycles_per_ns = None
+        self._cached = None
+
+    def configure(self, tune):
+        """Apply the tt_* --tune knobs. Called before set_device()"""
+        self.timing, self.drain_ops = tune.tt_timing, tune.tt_profiler_drain_ops
+        self.math_fidelity = tune.tt_math_fidelity or None
+
+    def set_device(self, index):
+        if self.timing == "device" and not self._profiler:
+            sys.exit("error: TT device timing needs ttnn's device profiler, which reads its settings when ttnn is "
+                     "imported, but they're overridden in the environment: "
+                     + " ".join(f"{k}={os.environ.get(k)!r}" for k in TT_PROFILER_ENV)
+                     + f". Unset them, or set them to {' '.join(f'{k}={v}' for k, v in TT_PROFILER_ENV.items())}, "
+                       "or pass --tune tt_timing=host")
+        self._index = index
+        self._dev = ttnn.open_device(device_id=index)
+        atexit.register(ttnn.close_device, self._dev)
+
+    @property
+    def device(self):
+        return self._dev
+
+    @property
+    def device_info(self):
+        grid = self._dev.compute_with_storage_grid_size()
+        dram = ttnn.get_memory_view(self._dev, ttnn.BufferType.DRAM)
+        return (f"ttnn device {self._index}: {self._dev.arch()}, {grid.x}x{grid.y} Tensix grid, "
+                f"{dram.num_banks * dram.total_bytes_per_bank / 2**30:.1f} GiB DRAM in {dram.num_banks} banks")
+
+    @property
+    def compute_info(self):
+        try:
+            version = importlib.metadata.version("ttnn")
+        except importlib.metadata.PackageNotFoundError:
+            version = "unknown"
+        return f"ttnn={version}, TT_METAL_HOME={os.environ.get('TT_METAL_HOME', '(unset)')}"
+
+    def compute_unit_count(self):
+        """Tensix cores in the compute grid, queried since harvesting varies per board."""
+        grid = self._dev.compute_with_storage_grid_size()
+        return grid.x * grid.y
+
+    def fidelity(self, dtype):
+        return self.math_fidelity or TT_DTYPES[dtype][1]
+
+    def dtype_note(self, dtype):
+        return f" (math fidelity {self.fidelity(dtype)}, TTNN default matmul config, {self.timing} timing)"
+
+    def event(self, enable_timing=True):
+        return TTEvent(self)
+
+    # --- timing related functions ---
+    def mark(self):
+        if self.timing == "host":
+            ttnn.synchronize_device(self._dev)
+            return time.perf_counter()
+        return self._timeline, self._issued
+
+    def elapsed_ms(self, a, b):
+        if self.timing == "host":
+            return (b - a) * 1000.0
+        (ta, i), (tb, j) = a, b
+        if not ta == tb == self._timeline:
+            raise RuntimeError("TT events from an earlier prepare_gemm() can't be timed: its records were dropped")
+        if j > len(self._kernels):
+            raise RuntimeError("TT event elapsed_time() before arch.synchronize() drained the profiler")
+        if j <= 1:
+            return 0.0
+        if j == i + 1:
+            return self._kernels[i][2] / 1e6
+        return (self._kernels[j - 1][1] - self._kernels[i][0]) / self._cycles_per_ns / 1e6
+
+    def issued(self):
+        """Count one matmul; drain before the profiler's buffer fills"""
+        self._issued += 1
+        if self._profiler and self._issued - len(self._kernels) >= self.drain_ops:
+            self.synchronize()
+
+    def synchronize(self):
+        ttnn.syncrhonize_device(self._dev)
+        if self._profiler:
+            self._drain()
+
+    def _read_profiler(self):
+        ttnn.ReadDeviceProfiler(self._dev)
+        data = ttnn.get_latest_programs_perf_data()
+        if len(data) > 1:
+            raise RuntimeError(f"TT device profiler returned data for devices {list(data)}, expected one")
+        uid = lambda p: (p.program_execution_uid.runtime_id, p.program_execution_uid.trace_id,
+                         p.program_execution_uid.trace_id_counter)
+        programs = sorted(next(iter(data.values()), ()), key=uid)
+        if len({uid(p) for p in programs}) != len(programs):
+            raise RuntimeError("TT device profiler returned duplicate program execution ids")
+        return programs
+
+    def _drain(self):
+        programs = self._read_profiler()
+        expected = self._issued - len(self._kernels)
+        if len(programs) != expected:
+            raise RuntimeError(f"TT device profiler returned {len(programs)} programs for {expected} matmuls; "
+                               f"timing would be misattributed (profiler buffer overflow? lower "
+                               f"--tune tt_profiler_drain_ops={self.drain_ops})")
+        for p in programs:
+            r = p.program_analyses_results[self.KERNEL_DURATION]
+            self._kernels.append((r.start_timestamp, r.end_timestamp, r.duration))
+        if self._cycles_per_ns is None and programs:
+            self._cycles_per_ns = float(np.median([(e - s) / d for s, e, d in self._kernels if d > 0]))
+
+    def new_timeline(self):
+        """Start counting matmuls afresh, dropping every program run so far (uploads, earlier shapes)."""
+        ttnn.synchronize_device(self._dev)
+        if self._profiler:
+            self._read_profiler()
+        self._timeline += 1
+        self._issued, self._kernels = 0, []
+
+    # --- GEMM setup ---
+    def release_cached(self):
+        if self._cached is not None:
+            for t in self._cached[1]:
+                ttnn.deallocate(t)
+            self._cached = None
+
+    def dram_fits(self, m, n, k, tile_bytes, headroom=64 * 2**20):
+        """A, B and C, interleaved over the DRAM banks in whole tile pages, fit in every bank's contiguous free space."""
+        view = ttnn.get_memory_view(self._dev, ttnn.BufferType.DRAM)
+        banks = view.num_banks
+        need = sum(-(-(e // 1024) // banks) * tile_bytes for e in (m * k, k * n, m * n)) + -(-headroom // banks)
+        return need <= min(view.total_bytes_free_per_bank, view.largest_contiguous_bytes_free_per_bank)
+
+    def gemm_fits(self, M, N, K, elem):
+        self.release_cached()
+        return self.dram_fits(M, N, K, round(elem * 1024))
+
+    def prepare_gemm(self, m, n, k, dtype):
+        """prepare_gemm() on TT: same (op, l2_cache, C, C_rand, flos) contract, with no-op stand-ins (see TTNoOp).
+        op.tensors is (A, B, C) for the dtype check. B is stored KxN - ttnn has no transposed view."""
+        if m % 32 or n % 32 or k % 32:
+            raise ValueError(f"TT matmuls work in 32x32 tiles, so M, N and K must be multiples of 32, got {m}x{n}x{k}")
+        tt_dtype_name, _, tile_bytes = TT_DTYPES[dtype]
+        tt_dtype, mem = getattr(ttnn, tt_dtype_name), ttnn.DRAM_MEMORY_CONFIG
+        key = (m, n, k, dtype)
+        if self._cached is None or self._cached[0] != key:
+            self.release_cached()
+            if not self.dram_fits(m, n, k, tile_bytes):
+                raise MemoryError(f"{m}x{n}x{k} {dtype} doesn't fit in the free device DRAM")
+            upload = lambda t: ttnn.from_torch(t, dtype=tt_dtype, layout=ttnn.TILE_LAYOUT, device=self._dev,
+                                               memory_config=mem)
+            A, B = upload(tt_host_randn(m, k)), upload(tt_host_randn(k, n))
+            C = ttnn.empty((m, n), dtype=tt_dtype, layout=ttnn.TILE_LAYOUT, device=self._dev, memory_config=mem)
+            self._cached = (key, (A, B, C))
+        A, B, C = self._cached[1]
+        ck = ttnn.init_device_compute_kernel_config(
+            self._dev.arch(), math_fidelity=getattr(ttnn.MathFidelity, self.fidelity(dtype)), math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True)
+
+        def op():
+            ttnn.matmul(A, B, compute_kernel_config=ck, dtype=tt_dtype, memory_config=mem, optional_output_tensor=C)
+            self.issued()
+        op.tensors = (A, B, C)
+        self.new_timeline()
+        stub = TTNoOp()
+        return op, stub, stub, stub, 2 * m * n * k
+
+    def gemm_rmse(self, dtype, m=512, n=512, k=512):
+        """Relative RMSE of a small matmul against an FP32 product of the same stored (quantized) inputs."""
+        op = self.prepare_gemm(m, n, k, dtype)[0]
+        op()
+        self.synchronize()
+        A, B, C = (ttnn.to_torch(t).float() for t in op.tensors)
+        ref = A @ B
+        return float(torch.sqrt(torch.mean((C - ref) ** 2)) / torch.sqrt(torch.mean(ref ** 2)))
+    
+
 def get_accelerator_arch():
     """
     returns: an Arch subclass instance for the active accelerator
@@ -512,7 +783,16 @@ def get_accelerator_arch():
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return MPSArch()
 
-    raise ValueError("Currently only cuda, rocm, hpu, xpu and mps are supported")
+    # tenstorrent
+    if importlib.util.find_spec("ttnn") is not None:
+        for k, v, in TT_PROFILER_ENV.items():
+            os.environ.setdefault(k, v)
+        global ttnn
+        import ttnn
+        if ttnn.GetNumAvailableDevices() > 0;
+            return TTArch()
+
+    raise ValueError("Currently only cuda, rocm, hpu, xpu, mps, and tt are supported")
 
 arch = get_accelerator_arch()
 

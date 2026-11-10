@@ -577,6 +577,7 @@ class TTArch(Arch):
     
     Matmuls use TTNN's default (out-of-box) program config."""
 
+    telemetry_backend = "tt_umd"
     KERNEL_DURATION = "DEVICE KERNEL DURATION [ns]"
 
     def __init__(self):
@@ -592,11 +593,15 @@ class TTArch(Arch):
         self._kernels = []      #(start, end, duration) per matmul in issued order
         self._cycles_per_ns = None
         self._cached = None
+        self._want_telemetry = False
+        self._telem = self._telem_error = self._umd = self._tags = None
+        self._telem_where = ""      # "PCI p, board b", for the log header
 
-    def configure(self, tune):
-        """Apply the tt_* --tune knobs. Called before set_device()"""
+    def configure(self, tune, telemetry):
+        """Apply the tt_* --tune knobs and --telemetry. Called before set_device()"""
         self.timing, self.drain_ops = tune.tt_timing, tune.tt_profiler_drain_ops
         self.math_fidelity = tune.tt_math_fidelity or None
+        self._want_telemetry = telemetry == "on"
 
     def set_device(self, index):
         if self.timing == "device" and not self._profiler:
@@ -606,6 +611,11 @@ class TTArch(Arch):
                      + f". Unset them, or set them to {' '.join(f'{k}={v}' for k, v in TT_PROFILER_ENV.items())}, "
                        "or pass --tune tt_timing=host")
         self._index = index
+        if self._want_telemetry:
+            try:
+                self._telem = self._open_telemetry(index)
+            except Exception as e:  # raised from telemetry_init, so Telemetry reports it as for any vendor
+                self._telem_error = e
         self._dev = ttnn.open_device(device_id=index)
         atexit.register(ttnn.close_device, self._dev)
 
@@ -617,7 +627,11 @@ class TTArch(Arch):
     def device_info(self):
         grid = self._dev.compute_with_storage_grid_size()
         dram = ttnn.get_memory_view(self._dev, ttnn.BufferType.DRAM)
-        return (f"ttnn device {self._index}: {self._dev.arch()}, {grid.x}x{grid.y} Tensix grid, "
+        where = ""
+        if self._telem is not None:
+            limit = self._read(self._telem, "BOARD_POWER_LIMIT")
+            where = f", {self._telem_where}, {limit} W board power limit"
+        return (f"ttnn device {self._index}{where}: {self._dev.arch()}, {grid.x}x{grid.y} Tensix grid, "
                 f"{dram.num_banks * dram.total_bytes_per_bank / 2**30:.1f} GiB DRAM in {dram.num_banks} banks")
 
     @property
@@ -641,6 +655,51 @@ class TTArch(Arch):
 
     def event(self, enable_timing=True):
         return TTEvent(self)
+
+    # --- telemetry ---
+    def _open_telemetry(self, index):
+        """ARC telemetry reader for the card behind ttnn device `index`, opened before ttnn takes the device.
+
+        ttnn ids aren't PCI device numbers (QuietBox: ttnn 0 is PCI 1) and ttnn.GetPCIeDeviceID returns its argument,
+        so the cluster descriptor gives the PCI number and the board id confirms it: reading another card's power and
+        clock would silently validate the wrong numbers. Only this card is initialized."""
+        import tt_umd
+        import yaml
+
+        with open(ttnn.cluster.serialize_cluster_descriptor().strip()) as f:
+            desc = yaml.safe_load(f)
+        pci = {chip: p for entry in desc["chips_with_mmio"] for chip, p in entry.items()}[index]
+        boards = ({k: v for entry in b for k, v in entry.items()} for b in desc["boards"])
+        board = next(b["board_id"] for b in boards if index in b["chips"])
+        umd = tt_umd.TTDevice.create(pci)
+        umd.init_tt_device()  # required before get_board_id() and the telemetry reader
+        if umd.get_board_id() != board:
+            raise RuntimeError(f"ttnn device {index}: PCI {pci} has board {umd.get_board_id()}, expected {board}")
+        self._umd, self._tags, self._telem_where = umd, tt_umd.TelemetryTag, f"PCI {pci}, board {board}"
+        return umd.get_arc_telemetry_reader()
+
+    def _read(self, handle, tag):
+        return handle.read_entry(int(getattr(self._tags, tag)))
+
+    def telemetry_init(self, index):
+        if self._telem_error is not None:
+            raise self._telem_error
+        return self._telem
+
+    def read_power(self, handle, instant=False):
+        return float(self._read(handle, "TDP"))  # whole watts
+
+    def read_clock(self, handle):
+        return float(self._read(handle, "AICLK"))
+
+    def read_max_clock(self, handle):
+        return float(self._read(handle, "AICLK_LIMIT_MAX"))
+
+    def read_temp(self, handle):
+        return self._read(handle, "ASIC_TEMPERATURE") / 65536  # 16.16 fixed point
+
+    def read_device_name(self, handle):
+        return f"Tenstorrent {self._umd.get_board_type()}"
 
     # --- timing related functions ---
     def mark(self):
@@ -1216,10 +1275,11 @@ def apply_headlines(headline, best_tflops, best_config, msmf, mamf):
 _last_telem = {}
 
 
-TELEMETRY_PACKAGE_NAMES = {"nvml": "nvidia-ml-py", "amdsmi": "amdsmi", "hlml": "habana-pyhlml"}
+TELEMETRY_PACKAGE_NAMES = {"nvml": "nvidia-ml-py", "amdsmi": "amdsmi", "hlml": "habana-pyhlml", "tt_umd": "tt_umd"}
 TELEMETRY_PACKAGES = {"nvml": "pip install nvidia-ml-py (not the deprecated `pynvml` package)",
                       "amdsmi": "install amdsmi (ships with ROCm: pip install /opt/rocm/share/amd_smi)",
-                      "hlml": "pip install habana-pyhlml"}
+                      "hlml": "pip install habana-pyhlml",
+                      "tt_umd": "run from tt-metal's python_env, which ships tt_umd"}
 
 
 def telemetry_install_hint():
@@ -2313,7 +2373,7 @@ if __name__ == '__main__':
     args = parse_args()
 
     if arch.name == "tt":
-        arch.configure(args.tune)
+        arch.configure(args.tune, args.telemetry)
 
     arch.set_device(args.cuda_device)
     device = arch.device

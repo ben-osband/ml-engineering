@@ -544,13 +544,13 @@ class TTNoOp:
     def zero_(self):
         pass
 
-    def copy_(self):
+    def copy_(self, other):
         pass
 
 
 class TTEvent:
     """A point in the matmul stream. record() costs nothing and doesn't stop the queue, like a CUDA event:
-    it notes how many matmuls were issues so far. elapsed_time() then reads the profiler records arch.synchronize() drained."""
+    it notes how many matmuls were issued so far. elapsed_time() then reads the profiler records arch.synchronize() drained."""
     def __init__(self, tt_arch):
         self._arch = tt_arch
         self._at = None
@@ -570,8 +570,8 @@ class TTArch(Arch):
     
     Timing: ttnn events can't be timed, so each matmul's time is read from ttnn's in-process device
     profiler instead - the device kernel duration of its program, the time from the first core starting
-    to the last one finishing it. Every matmul the op() closure issues is counter; synchronize() reads
-    the profiler and keeps oe record per matmul, in issue order, so a TTEvent resolves to records: a
+    to the last one finishing it. Every matmul the op() closure issues is counted; synchronize() reads
+    the profiler and keeps one record per matmul, in issue order, so a TTEvent resolves to records: a
     start/end pair around one matmul gets that matmul's kernel time, and a span over several gets the device
     time from the first one's start to the last one's end as CUDA events would.
     
@@ -657,7 +657,7 @@ class TTArch(Arch):
             raise RuntimeError("TT events from an earlier prepare_gemm() can't be timed: its records were dropped")
         if j > len(self._kernels):
             raise RuntimeError("TT event elapsed_time() before arch.synchronize() drained the profiler")
-        if j <= 1:
+        if j <= i:
             return 0.0
         if j == i + 1:
             return self._kernels[i][2] / 1e6
@@ -670,7 +670,7 @@ class TTArch(Arch):
             self.synchronize()
 
     def synchronize(self):
-        ttnn.syncrhonize_device(self._dev)
+        ttnn.synchronize_device(self._dev)
         if self._profiler:
             self._drain()
 
@@ -789,7 +789,7 @@ def get_accelerator_arch():
             os.environ.setdefault(k, v)
         global ttnn
         import ttnn
-        if ttnn.GetNumAvailableDevices() > 0;
+        if ttnn.GetNumAvailableDevices() > 0:
             return TTArch()
 
     raise ValueError("Currently only cuda, rocm, hpu, xpu, mps, and tt are supported")
@@ -862,13 +862,16 @@ def print_benchmark_header(dtype, device, notes="None"):
     device_info = arch.device_info
     compute_info = arch.compute_info
 
+    tt_env = "".join(f"\n- {k}={os.environ.get(k, '')}" for k in TT_PROFILER_ENV) if arch.name == "tt" else ""
+
+
     print(f"""
 Benchmark started on {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
 
 ** Command line:
 {sys.executable} {" ".join(map(shlex.quote, sys.argv))}
 
-** Dtype: {dtype}
+** Dtype: {dtype}{arch.dtype_note(dtype)}
 
 ** Platform/Device info:
 - {" ".join(platform.uname())}
@@ -879,7 +882,7 @@ Benchmark started on {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
 - {compute_info}
 
 ** Critical environment variables:
-- PYTORCH_TUNABLEOP_ENABLED={os.environ.get("PYTORCH_TUNABLEOP_ENABLED", "0")}
+- PYTORCH_TUNABLEOP_ENABLED={os.environ.get("PYTORCH_TUNABLEOP_ENABLED", "0")}{tt_env}
 
 ** Additional notes:
 - benchmark version: {benchmark_version}
@@ -896,6 +899,10 @@ Benchmark started on {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
 def prepare_gemm(m, n, k, dtype, device):
     """Allocate operands for --dtype `dtype` (a SUPPORTED_DTYPES name) and return (op, l2_cache, C, C_rand, flos).
     `op()` writes into C."""
+
+    if arch.name == "tt":
+        return arch.prepare_gemm(m, n, k, dtype)
+
     l2_cache = torch.empty(int(256 * 2**20 / 4), dtype=torch.int, device=device)
     out_dtype = SUPPORTED_DTYPES[dtype]
 
@@ -1112,6 +1119,8 @@ def dtype_element_size(dtype):
         return 0.5
     if dtype == "mxfp8":
         return 1
+    if dtype in ("bfloat8_b", "bfloat4_b"):
+        return TT_DTYPES[dtype][2] / 1024
     return torch.empty(0, dtype=SUPPORTED_DTYPES[dtype]).element_size()
 
 def wave_efficiency(m, n, sms, tile_m=128, tile_n=256):
@@ -1406,14 +1415,8 @@ def confirm_msmf(shapes, args, dtype, device, telem, all_mean_tflops, walk_mn=()
 
 
 def gemm_fits(M, N, K, elem):
-    """True if A/B/C(+C_rand) for this shape fit in ~90% of free CUDA VRAM (or unknown)."""
-    try:
-        free, _total = torch.cuda.mem_get_info()
-    except Exception:
-        return True
-    need = (M * K + K * N + 2 * M * N) * elem + 256 * 2**20  # A, B, C, C_rand + l2 buffer
-    return need < free * 0.9
-
+    """True if this shape's GEMM buffers fit in the device memory (see Arch.gemm_fits)."""
+    return arch.gemm_fits(M, N, K, elem)
 
 def top_shapes(measured, n, prefer_mn=None, prefer_slots=0):
     """Top-N scout shapes by power-aware score (unsaturated boosts are discounted).
@@ -1628,15 +1631,20 @@ def settle_clock(device, telem, max_size, settle_s):
         return
     detail(f"  settle clock: full load until the SM clock stops dropping (<= {settle_s}s) ...")
     s = min(8192, max_size)
-    sa = torch.randn(s, s, dtype=torch.bfloat16, device=device)
-    sb = torch.randn(s, s, dtype=torch.bfloat16, device=device)
-    sc = torch.empty(s, s, dtype=torch.bfloat16, device=device)
+    if arch.name == "tt":
+        sa = sb = sc = None
+        mm = prepare_gemm(s, s, s, "bfloat16", device)[0]
+    else:
+        sa = torch.randn(s, s, dtype=torch.bfloat16, device=device)
+        sb = torch.randn(s, s, dtype=torch.bfloat16, device=device)
+        sc = torch.empty(s, s, dtype=torch.bfloat16, device=device)
+        mm = lambda: torch.mm(sa, sb, out=sc)
     t_end = time.time() + settle_s
     prev_clk, stable_ticks = None, 0
     t0 = time.time()
     while time.time() < t_end:
         for _ in range(100):
-            torch.mm(sa, sb, out=sc)
+            mm()
         arch.synchronize()
         clk = telem.clock() if telem_ok(telem) else None
         status(f"  settle clock {time.time() - t0:4.1f}s" + (f"  {clk:.0f}MHz" if clk is not None else ""))
@@ -1998,6 +2006,18 @@ def gemm_error(dtype_name, device):
 def dtype_checks(dtype_name, device):
     """Exit if the current device can't run --dtype `dtype_name`. A tiny matmul finds out, since the vendor libraries
     raise on whatever the device or the software stack doesn't support, and failing here beats failing mid-search."""
+    if arch.name == "tt":
+        if dtype_name not in TT_DTYPES:
+            sys.exit(f"error: --dtype {dtype_name} doesn't run on Tenstorrent; use one of {', '.join(TT_DTYPES)}")
+        # a wrong compute config or dtype path gives wrong numbers without an error, so check them too
+        rmse = arch.gemm_rmse(dtype_name)
+        if rmse > TT_MAX_RELATIVE_RMSE[dtype_name]:
+            sys.exit(f"error: a 512x512x512 {dtype_name} matmul is off by {rmse:.3f} relative RMSE, above the "
+                     f"{TT_MAX_RELATIVE_RMSE[dtype_name]} limit - the matmul setup is wrong")
+        return
+    if dtype_name in ("bfloat8_b", "bfloat4_b"):
+        sys.exit(f"error: --dtype {dtype_name} is a Tenstorrent block-float format; it runs only on Tenstorrent")
+    
     if SUPPORTED_DTYPES[dtype_name] is None:
         reason = f"torch {torch.__version__} is too old"
     else:
@@ -2069,6 +2089,11 @@ def search_setup(args):
             if bad_k:
                 sys.exit(f"error: --dtype {args.dtype} needs K to be a multiple of 32, "
                          f"got K={','.join(map(str, bad_k))}")
+        if arch.name == "tt":
+            bad = [shape_str(s) for s in shapes if any(d % 32 for d in s)]
+            if bad:
+                sys.exit(f"error: TT matmuls work in 32x32 tiles, so M, N and K must be multiples of 32, got "
+                         f"{', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''}")
         return "grid", shapes, range_info, tuple(map(int, shapes[0]))
 
     # auto search derives its candidate shapes from the compute-unit layout (compute_unit_count + gemm_tile_hint)
@@ -2178,6 +2203,11 @@ class Tuning:
     msmf_lock_s: float = 4.0            # timed seconds re-measuring the leader
     msmf_lock_tries: int = 4            # leaders tried before accepting the best available
 
+    # Tenstorrent
+    tt_timing: str = "device"           # device: per-matmul kernel time from profiler; host: sync per event
+    tt_math_fidelity: str = ""          # LoFi/HiFi2/HiFi4; empty = default
+    tt_profiler_drain_ops: int = 500    # read the profiler every this many matmuls
+
     @classmethod
     def from_overrides(cls, pairs):
         """Build from `NAME=VALUE` strings; raise ValueError naming the bad one."""
@@ -2197,6 +2227,13 @@ class Tuning:
                     raise ValueError(f"--tune {pair!r}: expected a{'n' * (types[name] is int)} {types[name].__name__}")
         if tune.warmup not in ("adaptive", "fixed"):
             raise ValueError(f"--tune warmup={tune.warmup!r}: expected adaptive or fixed")
+        for name, allowed in (("tt_timing", ("device", "host")),
+                              ("tt_math_fidelity", ("", "LoFi", "HiFi2", "HiFi3", "HiFi4"))):
+            if getattr(tune, name) not in allowed:
+                raise ValueError(f"--tune {name}={getattr(tune, name)!r}: expected one of "
+                                 f"{', '.join(a for a in allowed if a)}")
+        if not 1 <= tune.tt_profiler_drain_ops <= 1000:
+            raise ValueError("--tune tt_profiler_drain_ops: expected 1..1000 (the profiler holds 1000 programs)")
         return tune
 
 
@@ -2274,6 +2311,9 @@ def parse_args():
 
 if __name__ == '__main__':
     args = parse_args()
+
+    if arch.name == "tt":
+        arch.configure(args.tune)
 
     arch.set_device(args.cuda_device)
     device = arch.device

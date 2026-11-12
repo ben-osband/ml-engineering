@@ -154,6 +154,16 @@ class Arch:
         """SMs (NVIDIA) / CUs (AMD) for wave packing; None on archs that don't model waves."""
         return None
 
+    def mn_layouts(self, max_size):
+        """Per-wave (M, N) layouts for auto's wave phase, keyed 1, 2, ... smallest first (see wave_mn_layouts)."""
+        return wave_mn_layouts(self.compute_unit_count(), max_size, *self.gemm_tile_hint)
+
+    def mn_steps(self, elem):
+        """M and N steps of auto's local grid: 256, rounded up to a multiple of the 128-byte tensor-core alignment."""
+        align = max(int(128 // elem), 1) # tensor-core element alignment
+        base = -(-256 // align) * align
+        return base, base
+
     def __init__(self):
         self.arch = "unknown"
 
@@ -579,6 +589,7 @@ class TTArch(Arch):
 
     telemetry_backend = "tt_umd"
     KERNEL_DURATION = "DEVICE KERNEL DURATION [ns]"
+    gemm_tile_hint = (32, 32)
 
     def __init__(self):
         self.arch = "tt"
@@ -646,6 +657,22 @@ class TTArch(Arch):
         """Tensix cores in the compute grid, queried since harvesting varies per board."""
         grid = self._dev.compute_with_storage_grid_size()
         return grid.x * grid.y
+
+    def mn_steps(self, elem):
+        """TTNN's default config for DRAM-interleaved matmuls (2D multicast) gives each core of the rows x cols grid a 
+        ceil(Mt/rows) x ceil(Nt/cols) block of 32x32 tiles, so M = 32*rows*a and N = 32*cols*b leave no core short.
+        The same for every TT dtype"""
+        grid = self._dev.compute_with_storage_grid_size()
+        return 32 * grid.y, 32 * grid.x
+
+    def mn_layouts(self, max_size):
+        """Grid-filling layouts, keyed 1, 2, ... smallest first like waves. Each size class is one per-core block of
+        a*b tiles; wave_mn_layouts with one "SM" and a (32*rows, 32*cols) tile picks its square, widest and tallest
+        (M, N). Classes step by 2**(1/4) in size from 1024 to max_size."""
+        m_step, n_step = self.mn_steps(None)
+        sizes = [1024 * 2 ** (i / 4) for i in range(int(4 * math.log2(max_size / 1024)) + 1)] + [max_size]
+        blocks = sorted({min(math.ceil(s / m_step), max_size // m_step) * min(math.ceil(s / n_step), max_size // n_step) for s in sizes})
+        return dict(enumerate(wave_mn_layouts(1, max_size, m_step, n_step, waves=blocks).values(), 1))
 
     def fidelity(self, dtype):
         return self.math_fidelity or TT_DTYPES[dtype][1]
@@ -2580,16 +2607,14 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
         sms = arch.compute_unit_count()  # main() checked that both geometry hooks return usable values
         tile_m, tile_n = arch.gemm_tile_hint
         elem = dtype_element_size(dtype)
-        align = max(int(128 // elem), 1)  # tensor-core element alignment (bf16->64, fp8->128, fp4->256, fp32->32)
-        base = 256                    # M/N step: a multiple of `align` and of the 256-wide tile
-        if base % align:
-            base = ((base // align) + 1) * align
+        m_step, n_step = arch.mn_steps(elem)  # M/N steps of the local grid (256 on GPUs)
+        steps = m_step if m_step == n_step else f"{m_step}x{n_step}"
         scout_i, scout_w = args.tune.scout_num_iterations, args.tune.scout_num_warmup_iterations
         max_size = args.tune.max_size
         k_min = 1024
         k_max = max_size - (max_size % 1024) or max_size
 
-        print(f"Auto search: CUs={sms} tile={tile_m}x{tile_n} dtype={args.dtype} elem={elem}B base={base} "
+        print(f"Auto search: CUs={sms} tile={tile_m}x{tile_n} dtype={args.dtype} elem={elem}B base={steps} "
               f"max_size={max_size}")
 
         memo = {}
@@ -2609,7 +2634,7 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
             square_by_wave = {}  # w -> most-square (M,N); forced into MSMF confirm later
             wave_layouts_by_wave = {}
             n_wave = 0
-            for w, (sq, layouts) in wave_mn_layouts(sms, max_size, tile_m, tile_n).items():
+            for w, (sq, layouts) in arch.mn_layouts(max_size).items():
                 square_by_wave[w] = sq
                 wave_layouts_by_wave[w] = set(layouts)
                 for (mm, nn) in layouts:
@@ -2646,15 +2671,15 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
                 peak_seeds = top_shapes_by_peak(scout_meta, args.tune.refine_seeds - n_power)
                 seeds = list(dict.fromkeys(power_seeds + peak_seeds))
                 r_mn, r_k = args.tune.refine_radius_mn, args.tune.refine_radius_k
-                detail(f"  tight grid (±{r_mn} MN @ {base}, ±{r_k} K @ 1024) around {len(seeds)} seed(s): "
+                detail(f"  tight grid (±{r_mn} MN @ {steps}, ±{r_k} K @ 1024) around {len(seeds)} seed(s): "
                        f"{', '.join(map(shape_str, seeds))}")
                 seen_g = set()
                 for (sm, sn, sk) in seeds:
                     for dm in range(-r_mn, r_mn + 1):
                         for dn in range(-r_mn, r_mn + 1):
                             for dk in range(-r_k, r_k + 1):
-                                mm, nn, kk = sm + dm * base, sn + dn * base, sk + dk * 1024
-                                if min(mm, nn, kk) < base or max(mm, nn, kk) > max_size:
+                                mm, nn, kk = sm + dm * m_step, sn + dn * n_step, sk + dk * 1024
+                                if min(mm, nn, kk) < min(m_step, n_step) or max(mm, nn, kk) > max_size:
                                     continue
                                 key = (mm, nn, kk)
                                 if key in seen_g:

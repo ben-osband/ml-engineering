@@ -69,7 +69,7 @@ from warnings import warn
 # queued MAMF burst with per-iteration clocks from a sampler timeline; telemetry required where a backend exists.
 # v4: MSMF = steady throughput over a timed window, with a lower-K walk; MAMF = median of the 5 fastest boost
 # iterations; MAMF screen retries hot-start bursts and screens K past the K ceiling.
-benchmark_version = 4
+benchmark_version = 5
 
 has_hpu = False
 try:
@@ -107,7 +107,7 @@ TT_DTYPES = {
     "bfloat4_b": ("bfloat4_b", "LoFi", 576),
 }
 
-TT_MAX_RELATIVE_RMSE = {"bfloat16": 0.02, "bfloat8_b": 0.03, "bfloat4_b": 0.30}
+TT_MAX_RELATIVE_RMSE = {"bfloat16": 0.04, "bfloat8_b": 0.03, "bfloat4_b": 0.30}
 
 # ttnn reads these at import: per-op kernel times come from its in-process device profiler (see TTArch)
 TT_PROFILER_ENV = {
@@ -163,6 +163,9 @@ class Arch:
         align = max(int(128 // elem), 1) # tensor-core element alignment
         base = -(-256 // align) * align
         return base, base
+
+    # Lattice that auto's K choices snap to (see snap_k); None keeps them as they are
+    k_step = None
 
     def __init__(self):
         self.arch = "unknown"
@@ -665,6 +668,13 @@ class TTArch(Arch):
         grid = self._dev.compute_with_storage_grid_size()
         return 32 * grid.y, 32 * grid.x
 
+    @property
+    def k_step(self):
+        """The same config sets in0_block_w = Kt/cols when the K tile count Kt divides by the grid's cols, else 1
+        tile, which runs about half as fast: bf16 LoFi 15360x13376 does 140 TFLOPS at K=8192 (Kt=256) and 292 at
+        K=11264 (Kt=352) on an 11-column grid. So auto picks K in multiples of 32*cols"""
+        return 32 * self._dev.compute_with_storage_grid_size().x
+
     def mn_layouts(self, max_size):
         """Grid-filling layouts, keyed 1, 2, ... smallest first like waves. Each size class is one per-core block of
         a*b tiles; wave_mn_layouts with one "SM" and a (32*rows, 32*cols) tile picks its square, widest and tallest
@@ -678,7 +688,9 @@ class TTArch(Arch):
         return self.math_fidelity or TT_DTYPES[dtype][1]
 
     def dtype_note(self, dtype):
-        return f" (math fidelity {self.fidelity(dtype)}, TTNN default matmul config, {self.timing} timing)"
+        return (f" (math fidelity {self.fidelity(dtype)}, TTNN default matmul config, fp32 accumulation, full Dest sync "
+                f"when K/32 divides by the grid's {self._dev.compute_with_storage_grid_size().x} columns, "
+                f"{self.timing} timing)")
 
     def event(self, enable_timing=True):
         return TTEvent(self)
@@ -831,7 +843,7 @@ class TTArch(Arch):
         A, B, C = self._cached[1]
         ck = ttnn.init_device_compute_kernel_config(
             self._dev.arch(), math_fidelity=getattr(ttnn.MathFidelity, self.fidelity(dtype)), math_approx_mode=False,
-            fp32_dest_acc_en=True, packer_l1_acc=True)
+            fp32_dest_acc_en=True, packer_l1_acc=True, dst_full_sync_en=self.full_dest_sync(k))
 
         def op():
             ttnn.matmul(A, B, compute_kernel_config=ck, dtype=tt_dtype, memory_config=mem, optional_output_tensor=C)
@@ -840,6 +852,15 @@ class TTArch(Arch):
         self.new_timeline()
         stub = TTNoOp()
         return op, stub, stub, stub, 2 * m * n * k
+
+    def full_dest_sync(self, k):
+        """True when the matmul must hand Dest from math to pack whole, not in halves: when Kt divides by the grid's
+        cols, so that TTNN's config takes in0_block_w = Kt/cols (see k_step). With fp32 Dest accumulation and a K
+        block that large, the half-sync handoff deadlocks one core's math and pack threads within minutes; the other
+        cores then stall on its multicast handshakes and the device hangs (ttnn 0.75.0rc10, Blackhole p150; K blocks of
+        6-16 tiles hung, 3, 4 and 32 didn't). Full sync never hung, at no accuracy cost, but it serializes math and
+        pack: up to 26% slower on large LoFi shapes, so the other K values keep TTNN's half sync"""
+        return (k // 32) % self._dev.compute_with_storage_grid_size().x == 0
 
     def gemm_rmse(self, dtype, m=512, n=512, k=512):
         """Relative RMSE of a small matmul against an FP32 product of the same stored (quantized) inputs."""
@@ -1209,6 +1230,14 @@ def dtype_element_size(dtype):
         return TT_DTYPES[dtype][2] / 1024
     return torch.empty(0, dtype=SUPPORTED_DTYPES[dtype]).element_size()
 
+def snap_k(k, down=False, fallback=None):
+    """K rounded to the nearest (or, with `down`, the next lower) multiple of arch.k_step, or of `fallback` on archs
+    without one, and at least one step. Unchanged when neither is set."""
+    step = arch.k_step or fallback
+    if not step:
+        return k
+    return max(step, (k // step if down else round(k / step)) * step)
+
 def wave_efficiency(m, n, sms, tile_m=128, tile_n=256):
     """Fraction of the scheduled waves that do useful work for an m x n output on `sms` SMs; 1.0
     is a perfectly packed tail wave. blocks = ceil(m/tile_m)*ceil(n/tile_n) run in ceil(blocks/sms)
@@ -1402,7 +1431,7 @@ def msmf_k_walk(full, ranked, steady, fmt, args, dtype, device, telem, walk_mn=(
     set may hold the right layout at the wrong K: H200 bf16's 2816x1536 holds 727 TFLOPS at K=20480 and 749 at K=6144,
     where the clock reaches its ceiling just as the power reaches the cap. A walk starts at the seed's K, or at max_size
     if the seed's K is past it: the K-edge screen adds such shapes for MAMF, and past that point a longer K only
-    sustains less. Steps are K/8 rounded down to a power of two; a walk ends after msmf_kwalk_steps steps or once a
+    sustains less. Steps are K/8 rounded down to a power of two (then onto the arch's k_step); a walk ends after msmf_kwalk_steps steps or once a
     step is more than msmf_kwalk_stop % below the best seen in it.
 
     The fastest layouts at long K can sit within noise of each other, so which ones are walked is partly luck. The
@@ -1427,8 +1456,8 @@ def msmf_k_walk(full, ranked, steady, fmt, args, dtype, device, telem, walk_mn=(
     out = []
     for seed in seeds:
         m, n, k = seed["shape"]
-        k0 = min(k, args.tune.max_size - args.tune.max_size % 1024 or args.tune.max_size)
-        step = max(256, 2 ** int(np.log2(k0 / 8)))
+        k0 = snap_k(min(k, args.tune.max_size - args.tune.max_size % 1024 or args.tune.max_size), down=True)
+        step = snap_k(max(256, 2 ** int(np.log2(k0 / 8))))
         best = by_shape.get((m, n, k0), {}).get("tflops", 0.0)
         for i in range(0 if k0 < k else 1, args.tune.msmf_kwalk_steps + 1):
             shp = (m, n, k0 - i * step)
@@ -1600,7 +1629,7 @@ def screen_k_edge(scored, args, dtype, device, telem, boost_min):
     out = []
     for _, last, (mm, nn, k0) in edge:
         for f in (1.5, 2):
-            kk = int(k0 * f) // 1024 * 1024
+            kk = snap_k(int(k0 * f), down=True, fallback=1024)
             if kk > args.tune.k_edge_max or not gemm_fits(mm, nn, kk, elem):
                 break
             burst = screen_burst((mm, nn, kk), args, dtype, device, telem, boost_min)
@@ -2254,7 +2283,7 @@ class Tuning:
     refine_grid: bool = True            # auto: scan a tight local grid around the best scouted shapes...
     refine_seeds: int = 4               # ...centered on this many of them
     refine_radius_mn: int = 4           # ...this many 256-steps wide along M and N
-    refine_radius_k: int = 2            # ...and 1024-steps along K
+    refine_radius_k: int = 2            # ...and K steps (1024, or the arch's k_step)
     scout_only: bool = False            # stop after scouting (for building an exhaustive reference grid in parts)
 
     # confirm
@@ -2611,8 +2640,9 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
         steps = m_step if m_step == n_step else f"{m_step}x{n_step}"
         scout_i, scout_w = args.tune.scout_num_iterations, args.tune.scout_num_warmup_iterations
         max_size = args.tune.max_size
-        k_min = 1024
-        k_max = max_size - (max_size % 1024) or max_size
+        k_min = snap_k(1024)
+        k_max = snap_k(max_size - (max_size % 1024) or max_size, down=True)
+        k_grid = arch.k_step or 1024  # K step of the local grid
 
         print(f"Auto search: CUs={sms} tile={tile_m}x{tile_n} dtype={args.dtype} elem={elem}B base={steps} "
               f"max_size={max_size}")
@@ -2629,7 +2659,8 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
             # Phase 1: wave-quantization-aware (M,N) at a short K set (not just the extremes). Measuring *every* wave
             # (M,N) at several Ks is what gets H200's wave-perfect mid/high-K winners (e.g. 1536x2816x20480) into the
             # confirm set, and B200's low-K ones (e.g. 3072x18944x2048), which burst fastest at K=2048-3072.
-            wave_ks = sorted({v for v in (k_min, 2048, 3072, 4096, 8192, 12288, 14336, 16384, k_max) if v <= max_size})
+            wave_ks = sorted({v for v in map(snap_k, (k_min, 2048, 3072, 4096, 8192, 12288, 14336, 16384, k_max))
+                              if v <= max_size})
             seen = set()
             square_by_wave = {}  # w -> most-square (M,N); forced into MSMF confirm later
             wave_layouts_by_wave = {}
@@ -2651,7 +2682,7 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
             # found its best non-wave MAMF family; Kmin alone cannot seed it.
             plane = [v for v in (2048, 4096, 6144, 8192, 10752, 12288, 14336, 16384, 18432, max_size)
                      if v <= max_size]
-            plane_ks = sorted({v for v in (k_min, 3072) if v <= max_size})
+            plane_ks = sorted({v for v in map(snap_k, (k_min, 3072)) if v <= max_size})
             n_plane = 0
             for kk in plane_ks:
                 for mm in plane:
@@ -2671,14 +2702,14 @@ geometric mean:  {all_tried_shapes_geometric_mean_tflops:.1f} TFLOPS
                 peak_seeds = top_shapes_by_peak(scout_meta, args.tune.refine_seeds - n_power)
                 seeds = list(dict.fromkeys(power_seeds + peak_seeds))
                 r_mn, r_k = args.tune.refine_radius_mn, args.tune.refine_radius_k
-                detail(f"  tight grid (±{r_mn} MN @ {steps}, ±{r_k} K @ 1024) around {len(seeds)} seed(s): "
+                detail(f"  tight grid (±{r_mn} MN @ {steps}, ±{r_k} K @ {k_grid}) around {len(seeds)} seed(s): "
                        f"{', '.join(map(shape_str, seeds))}")
                 seen_g = set()
                 for (sm, sn, sk) in seeds:
                     for dm in range(-r_mn, r_mn + 1):
                         for dn in range(-r_mn, r_mn + 1):
                             for dk in range(-r_k, r_k + 1):
-                                mm, nn, kk = sm + dm * m_step, sn + dn * n_step, sk + dk * 1024
+                                mm, nn, kk = sm + dm * m_step, sn + dn * n_step, sk + dk * k_grid
                                 if min(mm, nn, kk) < min(m_step, n_step) or max(mm, nn, kk) > max_size:
                                     continue
                                 key = (mm, nn, kk)

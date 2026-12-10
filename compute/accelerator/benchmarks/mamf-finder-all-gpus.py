@@ -15,7 +15,12 @@ while every GPU not being measured runs a continuous bf16 matmul that keeps it a
 For a single-GPU measurement with idle siblings, run mamf-finder.py on its own. With only one GPU visible (e.g. a
 1-GPU VM) this script runs just step 1, which is the same as running mamf-finder.py on its own.
 
-NVIDIA (CUDA) and AMD (ROCm) only; it exits with an error on any other accelerator.
+NVIDIA (CUDA), AMD (ROCm) and Tenstorrent Blackhole (ttnn) only; it exits with an error on any other accelerator.
+
+On Tenstorrent each process - every mamf-finder.py run and every card's matmul - sees only its own card, through
+TT_VISIBLE_DEVICES, so none of them opens, and locks, the cards of the others; there "GPU N" is ttnn device N (or the
+Nth one TT_VISIBLE_DEVICES lists), and mamf-finder.py measures it as its device 0. Each card's matmul is TTNN's default config, and it is stopped by closing
+its device, not by killing it mid-kernel, which can leave the card needing a reset.
 
 Usage:
 
@@ -46,7 +51,8 @@ Examples:
 
   CUDA_VISIBLE_DEVICES=0,1,2,3 python mamf-finder-all-gpus.py
       Only those 4 GPUs are measured or run the matmul; the rest of the node is left alone. GPU0 here means the first
-      visible GPU. On AMD, HIP_VISIBLE_DEVICES does the same.
+      visible GPU. On AMD, HIP_VISIBLE_DEVICES does the same, and on Tenstorrent TT_VISIBLE_DEVICES with ttnn
+      device ids.
 
 Environment variables:
 
@@ -66,6 +72,8 @@ Ctrl-C stops the current mamf-finder.py gracefully (it still prints its results)
 summary covers the GPUs measured so far. If GPU0 had no MSMF yet, there is nothing to summarize and it exits 1.
 """
 
+import glob
+import importlib.util
 import multiprocessing
 import os
 import re
@@ -93,9 +101,12 @@ HOT_C = 15
 LOW_POWER = 0.9
 # a cold torch import from a network filesystem can take a minute, and all the matmuls import it at once
 MATMUL_START_TIMEOUT_S = 300
+# a Tenstorrent card's matmul finishes its last 20 matmuls and closes its device within this time of being told to stop
+TT_STOP_TIMEOUT_S = 60
 
 finder = None        # the mamf-finder.py run in progress
 interrupted = False  # set by Ctrl-C / TERM: let the current run finish and report, skip the remaining GPUs
+tt_cards = None      # on Tenstorrent: the TT_VISIBLE_DEVICES id of each card this run uses, GPU0's first
 
 
 def die(msg):
@@ -119,15 +130,33 @@ def on_signal(signum, frame):
 
 
 def gpu_count():
-    """Visible GPUs. mamf-finder.py and the matmuls use torch.cuda, which only NVIDIA (CUDA) and AMD (ROCm) have."""
+    """Visible GPUs. mamf-finder.py and the matmuls use torch.cuda, which only NVIDIA (CUDA) and AMD (ROCm) have, or
+    ttnn on Tenstorrent, which sets `tt_cards`."""
+    global tt_cards
     import torch
-    if not (torch.cuda.is_available() and (torch.version.cuda or torch.version.hip)):
-        die("this script supports NVIDIA (CUDA) and AMD (ROCm) GPUs only, and torch sees neither; "
+    if torch.cuda.is_available() and (torch.version.cuda or torch.version.hip):
+        visible = torch.cuda.device_count()
+    elif importlib.util.find_spec("ttnn") is not None and (cards := tt_visible_cards()):
+        tt_cards = cards
+        visible = len(cards)
+    else:
+        die("this script supports NVIDIA (CUDA), AMD (ROCm) and Tenstorrent (ttnn) only, and sees none of them; "
             "on other accelerators run mamf-finder.py on each device instead")
-    n = os.environ.get("NUM_GPUS") or str(torch.cuda.device_count())
+    n = os.environ.get("NUM_GPUS") or str(visible)
     if not n.isdigit() or int(n) < 1:
         die(f"NUM_GPUS must be a positive integer, got {n!r}")
+    if tt_cards is not None:
+        tt_cards = tt_cards[:int(n)]
     return int(n)
+
+
+def tt_visible_cards():
+    """The ttnn device ids of the Tenstorrent cards to use: TT_VISIBLE_DEVICES's, or one per /dev/tenstorrent device.
+    They aren't counted by ttnn, which would start tt-metal's runtime on every card in this process."""
+    visible = os.environ.get("TT_VISIBLE_DEVICES", "").strip()
+    if visible:
+        return [c.strip() for c in visible.split(",")]
+    return [str(i) for i in range(len(glob.glob("/dev/tenstorrent/[0-9]*")))]
 
 
 def without_shape_selection(args):
@@ -157,31 +186,79 @@ def matmul(gpu, started):
         started.set()
 
 
+def tt_matmul(card, started, stop):
+    """matmul() on a Tenstorrent card: a continuous bf16 8192x8192 ttnn.matmul, in TTNN's default config, until `stop`.
+    K=8192 is 256 tiles, which doesn't divide by the grid's 11 columns, so it stays off the K values whose deep K
+    blocks hang some cards under TTNN's default half-sync Dest (see TTArch.full_dest_sync in mamf-finder.py)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # stop_matmuls() ends it; Ctrl-C is for mamf-finder.py
+    os.environ["TT_VISIBLE_DEVICES"] = card  # read when ttnn starts, so this process opens and locks only its card
+    import torch
+    import ttnn
+    dev = ttnn.open_device(device_id=0)
+    try:
+        mem = ttnn.DRAM_MEMORY_CONFIG
+        a = ttnn.from_torch(torch.randn(8192, 8192, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mem)
+        c = ttnn.empty((8192, 8192), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mem)
+        while not stop.is_set():
+            for _ in range(20):
+                ttnn.matmul(a, a, memory_config=mem, optional_output_tensor=c)
+            ttnn.synchronize_device(dev)
+            started.set()
+    finally:
+        ttnn.close_device(dev)
+
+
 def start_matmuls(num_gpus, measured_gpu):
-    """Start the matmul on every GPU except `measured_gpu` and wait until they all run."""
+    """Start the matmul on every GPU except `measured_gpu` and wait until they all run. Return the processes and the
+    event that stops the Tenstorrent ones. Tenstorrent cards start one at a time: the first compiles the matmul's
+    kernels and the others find them in tt-metal's kernel cache instead of all compiling them into it at once."""
     ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
     procs = []
-    for gpu in range(num_gpus):
-        if gpu != measured_gpu:
-            started = ctx.Event()
-            proc = ctx.Process(target=matmul, args=(gpu, started), daemon=True)
-            proc.start()
-            procs.append((gpu, proc, started))
     deadline = time.time() + MATMUL_START_TIMEOUT_S
-    for gpu, proc, started in procs:
+
+    def wait_started(gpu, proc, started):
+        """False once the deadline has passed."""
         while not started.wait(1):
             if not proc.is_alive():
                 warn(f"the matmul on GPU{gpu} exited (code {proc.exitcode}) before it started; continuing")
-                break
+                return True
             if time.time() > deadline:
                 warn(f"not every matmul started within {MATMUL_START_TIMEOUT_S}s; continuing")
-                return [p for _, p, _ in procs]
-    return [p for _, p, _ in procs]
+                return False
+        return True
+
+    for gpu in range(num_gpus):
+        if gpu != measured_gpu:
+            started = ctx.Event()
+            if tt_cards is None:
+                proc = ctx.Process(target=matmul, args=(gpu, started), daemon=True)
+            else:
+                proc = ctx.Process(target=tt_matmul, args=(tt_cards[gpu], started, stop), daemon=True)
+            proc.start()
+            procs.append((gpu, proc, started))
+            if tt_cards is not None and not wait_started(gpu, proc, started):
+                return [p for _, p, _ in procs], stop
+    if tt_cards is None:
+        for gpu, proc, started in procs:
+            if not wait_started(gpu, proc, started):
+                break
+    return [p for _, p, _ in procs], stop
 
 
-def stop_matmuls(procs):
+def stop_matmuls(procs, stop):
+    if tt_cards is not None:
+        stop.set()
+        deadline = time.time() + TT_STOP_TIMEOUT_S
+        for proc in procs:
+            proc.join(max(0, deadline - time.time()))
+        if stuck := [p for p in procs if p.is_alive()]:
+            warn(f"{len(stuck)} Tenstorrent matmul(s) didn't close their device within {TT_STOP_TIMEOUT_S}s; "
+                 "killing them, which can leave a card needing a reset (tt-smi -r)")
     for proc in procs:
-        proc.terminate()
+        if proc.is_alive():
+            proc.terminate()
     for proc in procs:
         proc.join()
 
@@ -190,14 +267,16 @@ def run_finder(gpu, args, out_dir):
     """Run mamf-finder.py on `gpu` and wait for it to exit; return its exit code."""
     global finder
     log = out_dir / f"gpu{gpu}.txt"
+    # on Tenstorrent the run sees only its own card, as its device 0
+    env, device = (None, gpu) if tt_cards is None else ({**os.environ, "TT_VISIBLE_DEVICES": tt_cards[gpu]}, 0)
     # the child gets this interpreter's flags, e.g. -I, or it may import other packages than this process does
     cmd = [sys.executable, *subprocess._args_from_interpreter_flags(), str(FINDER), *args,
-           "--cuda-device", str(gpu), "--output-file", str(log)]
+           "--cuda-device", str(device), "--output-file", str(log)]
     if gpu == 0:
-        finder = subprocess.Popen(cmd)
+        finder = subprocess.Popen(cmd, env=env)
     else:
         with open(out_dir / f"gpu{gpu}.err", "w") as err:
-            finder = subprocess.Popen([*cmd, "--no-verbose"], stdout=err, stderr=subprocess.STDOUT)
+            finder = subprocess.Popen([*cmd, "--no-verbose"], stdout=err, stderr=subprocess.STDOUT, env=env)
     rc = finder.wait()
     finder = None
     return rc
@@ -205,11 +284,11 @@ def run_finder(gpu, args, out_dir):
 
 def measure(gpu, args, num_gpus, out_dir):
     """Measure `gpu` with mamf-finder.py while every other GPU runs the matmul; return its exit code."""
-    procs = start_matmuls(num_gpus, gpu)
+    procs, stop = start_matmuls(num_gpus, gpu)
     try:
         return 1 if interrupted else run_finder(gpu, args, out_dir)
     finally:
-        stop_matmuls(procs)
+        stop_matmuls(procs, stop)
 
 
 def physical_gpus(num_gpus):

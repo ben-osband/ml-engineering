@@ -46,7 +46,7 @@ Supported accelerators:
 - Apple silicon (MPS)
 - Tenstorrent Blackhole (p150)
 
-`--search auto` (default) derives its shapes from the GPU's compute-unit layout, which `mamf-finder.py` models only for NVIDIA, AMD and Tenstorrent; on the others give it a range with `--search grid`. Power/clock telemetry, whose SM clock certifies that a MAMF iteration ran at boost, exists for NVIDIA, AMD, Gaudi and Tenstorrent (see the telemetry note below). [`mamf-finder-all-gpus.py`](mamf-finder-all-gpus.py) runs on NVIDIA and AMD only.
+`--search auto` (default) derives its shapes from the GPU's compute-unit layout, which `mamf-finder.py` models only for NVIDIA, AMD and Tenstorrent; on the others give it a range with `--search grid`. Power/clock telemetry, whose SM clock certifies that a MAMF iteration ran at boost, exists for NVIDIA, AMD, Gaudi and Tenstorrent (see the telemetry note below). [`mamf-finder-all-gpus.py`](mamf-finder-all-gpus.py) runs on NVIDIA, AMD and Tenstorrent only.
 
 Important notes:
 - if you can find a better and more efficient way to detect the best matmul TFLOPS by approaching each new accelerator as a black box, please kindly send a PR with the improvement including the generated log file.

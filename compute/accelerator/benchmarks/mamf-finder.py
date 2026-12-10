@@ -69,6 +69,8 @@ from warnings import warn
 # queued MAMF burst with per-iteration clocks from a sampler timeline; telemetry required where a backend exists.
 # v4: MSMF = steady throughput over a timed window, with a lower-K walk; MAMF = median of the 5 fastest boost
 # iterations; MAMF screen retries hot-start bursts and screens K past the K ceiling.
+# v5: Tenstorrent Blackhole (ttnn): per-matmul device-profiler timing, tt_umd telemetry, auto search on the Tensix
+# grid with K in multiples of 32 x grid columns. GPU measurements are unchanged from v4.
 benchmark_version = 5
 
 has_hpu = False
@@ -580,14 +582,14 @@ class TTEvent:
 
 class TTArch(Arch):
     """Tenstorrent Blackhole (p150) via ttnn; run from tt-metal's python_env
-    
+
     Timing: ttnn events can't be timed, so each matmul's time is read from ttnn's in-process device
     profiler instead - the device kernel duration of its program, the time from the first core starting
     to the last one finishing it. Every matmul the op() closure issues is counted; synchronize() reads
     the profiler and keeps one record per matmul, in issue order, so a TTEvent resolves to records: a
     start/end pair around one matmul gets that matmul's kernel time, and a span over several gets the device
     time from the first one's start to the last one's end as CUDA events would.
-    
+
     Matmuls use TTNN's default (out-of-box) program config."""
 
     telemetry_backend = "tt_umd"
@@ -662,7 +664,7 @@ class TTArch(Arch):
         return grid.x * grid.y
 
     def mn_steps(self, elem):
-        """TTNN's default config for DRAM-interleaved matmuls (2D multicast) gives each core of the rows x cols grid a 
+        """TTNN's default config for DRAM-interleaved matmuls (2D multicast) gives each core of the rows x cols grid a
         ceil(Mt/rows) x ceil(Nt/cols) block of 32x32 tiles, so M = 32*rows*a and N = 32*cols*b leave no core short.
         The same for every TT dtype"""
         grid = self._dev.compute_with_storage_grid_size()
@@ -870,7 +872,7 @@ class TTArch(Arch):
         A, B, C = (ttnn.to_torch(t).float() for t in op.tensors)
         ref = A @ B
         return float(torch.sqrt(torch.mean((C - ref) ** 2)) / torch.sqrt(torch.mean(ref ** 2)))
-    
+
 
 def get_accelerator_arch():
     """
@@ -892,14 +894,14 @@ def get_accelerator_arch():
 
     # tenstorrent
     if importlib.util.find_spec("ttnn") is not None:
-        for k, v, in TT_PROFILER_ENV.items():
+        for k, v in TT_PROFILER_ENV.items():
             os.environ.setdefault(k, v)
         global ttnn
         import ttnn
         if ttnn.GetNumAvailableDevices() > 0:
             return TTArch()
 
-    raise ValueError("Currently only cuda, rocm, hpu, xpu, mps, and tt are supported")
+    raise ValueError("Currently only cuda, rocm, hpu, xpu, mps and tt are supported")
 
 arch = get_accelerator_arch()
 
@@ -970,7 +972,6 @@ def print_benchmark_header(dtype, device, notes="None"):
     compute_info = arch.compute_info
 
     tt_env = "".join(f"\n- {k}={os.environ.get(k, '')}" for k in TT_PROFILER_ENV) if arch.name == "tt" else ""
-
 
     print(f"""
 Benchmark started on {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}
@@ -2133,7 +2134,7 @@ def dtype_checks(dtype_name, device):
         return
     if dtype_name in ("bfloat8_b", "bfloat4_b"):
         sys.exit(f"error: --dtype {dtype_name} is a Tenstorrent block-float format; it runs only on Tenstorrent")
-    
+
     if SUPPORTED_DTYPES[dtype_name] is None:
         reason = f"torch {torch.__version__} is too old"
     else:

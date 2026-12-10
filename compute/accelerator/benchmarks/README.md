@@ -44,8 +44,9 @@ Supported accelerators:
 - Intel Gaudi2/3
 - Intel GPUs (A770, A750, B580, etc.)
 - Apple silicon (MPS)
+- Tenstorrent Blackhole (p150)
 
-`--search auto` (default) derives its shapes from the GPU's compute-unit layout, which `mamf-finder.py` models only for NVIDIA and AMD; on the others give it a range with `--search grid`. Power/clock telemetry, whose SM clock certifies that a MAMF iteration ran at boost, exists for NVIDIA, AMD and Gaudi (see the telemetry note below). [`mamf-finder-all-gpus.py`](mamf-finder-all-gpus.py) runs on NVIDIA and AMD only.
+`--search auto` (default) derives its shapes from the GPU's compute-unit layout, which `mamf-finder.py` models only for NVIDIA, AMD and Tenstorrent; on the others give it a range with `--search grid`. Power/clock telemetry, whose SM clock certifies that a MAMF iteration ran at boost, exists for NVIDIA, AMD, Gaudi and Tenstorrent (see the telemetry note below). [`mamf-finder-all-gpus.py`](mamf-finder-all-gpus.py) runs on NVIDIA and AMD only.
 
 Important notes:
 - if you can find a better and more efficient way to detect the best matmul TFLOPS by approaching each new accelerator as a black box, please kindly send a PR with the improvement including the generated log file.
@@ -94,7 +95,18 @@ On ROCm, `--search auto` prints a note that it was checked against an exhaustive
 **Intel dGPUs (A770, A750, B580, etc.)**
 - Follow Intel Extension for PyTorch [installation steps](https://pytorch-extension.intel.com/installation?platform=gpu)
 
-**Telemetry on NVIDIA, AMD and Gaudi:** the SM clock certifies that a MAMF iteration ran at boost, power ranks the scouted shapes, and both are printed next to each number; MSMF is judged on throughput alone. `mamf-finder.py` refuses to start if the telemetry package is missing (`nvidia-ml-py`, `amdsmi`, `habana-pyhlml` correspondingly) or can't read power/clock; `--telemetry off` runs anyway, with MAMF not boost-validated. The `amdsmi` reads are confirmed on MI300X and as of this writing the `pyhlml` reads are untested on hardware. On MI300X the card hits its 750 W cap within one BF16 kernel and bursts after an idle start *slower*, not faster, so on this particular GPU MAMF is less reliable than MSMF.
+**Tenstorrent Blackhole (p150)**
+
+Run from tt-metal's Python environment, which has `ttnn` and `tt_umd`:
+
+```bash
+source $TT_METAL_HOME/python_env/bin/activate
+python mamf-finder.py --dtype bfloat16
+```
+
+`--dtype` takes `bfloat16` and Tenstorrent's block-float formats `bfloat8_b` and `bfloat4_b` (one shared exponent per 16 elements), which run at math fidelity HiFi4, HiFi2 and LoFi respectively; `--tune tt_math_fidelity=LoFi|HiFi2|HiFi3|HiFi4` picks another. The matmuls use TTNN's default program config, so the numbers are what a TTNN user gets without tuning, and each one is timed by ttnn's device profiler, from the first core's start to the last core's end. `--search auto` steps M and N by 32 times the Tensix grid's rows and columns, and K by 32 times its columns (352 on the 11x10 grid of a p150): TTNN's default config multiplies more than one K tile per step only when K/32 divides by the grid's columns, and runs about half as fast otherwise - bf16 LoFi `15360x13376` does 140 TFLOPS at K=8192 and 292 at K=11264. At those K values `mamf-finder.py` turns on full Dest sync, because with TTNN's default half sync some of them hang the device within minutes, on 2 of the 4 cards of one machine; full sync costs about 0–5% on small shapes and up to 26% on large LoFi shapes. Pick the card with `--cuda-device N`, its ttnn device id.
+
+**Telemetry on NVIDIA, AMD, Gaudi and Tenstorrent:** the SM clock certifies that a MAMF iteration ran at boost, power ranks the scouted shapes, and both are printed next to each number; MSMF is judged on throughput alone. `mamf-finder.py` refuses to start if the telemetry package is missing (`nvidia-ml-py`, `amdsmi`, `habana-pyhlml`, `tt_umd` correspondingly) or can't read power/clock; `--telemetry off` runs anyway, with MAMF not boost-validated. The `amdsmi` reads are confirmed on MI300X and as of this writing the `pyhlml` reads are untested on hardware. On MI300X the card hits its 750 W cap within one BF16 kernel and bursts after an idle start *slower*, not faster, so on this particular GPU MAMF is less reliable than MSMF. On a Tenstorrent p150a the MAMF lines read the idle 41–43 W at 1350 MHz, the clock's maximum: a burst of millisecond-long matmuls is too short to show up in the firmware's power and clock readings. The published MSMF shapes, over seconds of load, read 166–218 W at 1348–1349 MHz.
 
 ### Examples of usage
 
